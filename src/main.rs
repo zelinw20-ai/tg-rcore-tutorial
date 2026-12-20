@@ -735,10 +735,19 @@ mod impls {
         /// V 操作：释放信号量，唤醒等待线程
         fn semaphore_up(&self, _caller: Caller, sem_id: usize) -> isize {
             let processor: *mut ProcessorInner = PROCESSOR.get_mut() as *mut ProcessorInner;
+            let tid = unsafe { (*processor).current().unwrap().tid };
             let current_proc = unsafe { (*processor).get_current_proc().unwrap() };
             let sem = Arc::clone(current_proc.semaphore_list[sem_id].as_ref().unwrap());
-            if let Some(tid) = sem.up() {
-                unsafe { (*processor).re_enque(tid); }
+            if let Some(waking_tid) = sem.up() {
+                // 该资源由调用者转交给被唤醒的等待线程，用于死锁检测的资源统计。
+                current_proc.sem_wait.remove(&waking_tid);
+                *current_proc.sem_alloc.entry((waking_tid, sem_id)).or_insert(0) += 1;
+                if let Some(count) = current_proc.sem_alloc.get_mut(&(tid, sem_id)) {
+                    if *count > 0 { *count -= 1; }
+                }
+                unsafe { (*processor).re_enque(waking_tid); }
+            } else if let Some(count) = current_proc.sem_alloc.get_mut(&(tid, sem_id)) {
+                if *count > 0 { *count -= 1; }
             }
             0
         }
@@ -746,11 +755,30 @@ mod impls {
         /// P 操作：获取信号量，不可用则阻塞
         fn semaphore_down(&self, _caller: Caller, sem_id: usize) -> isize {
             let processor: *mut ProcessorInner = PROCESSOR.get_mut() as *mut ProcessorInner;
-            let current = unsafe { (*processor).current().unwrap() };
-            let tid = current.tid;
+            let pid = unsafe { (*processor).get_current_proc().unwrap().pid };
+            let threads = unsafe {
+                (*processor).get_thread(pid).map(|v| v.clone()).unwrap_or_default()
+            };
+            let tid = unsafe { (*processor).current().unwrap().tid };
             let current_proc = unsafe { (*processor).get_current_proc().unwrap() };
             let sem = Arc::clone(current_proc.semaphore_list[sem_id].as_ref().unwrap());
-            if !sem.down(tid) { -1 } else { 0 }
+            let available = { sem.inner.exclusive_access().count > 0 };
+            // 练习题：开启死锁检测且当前请求会阻塞时，先以银行家算法检查安全性。
+            if current_proc.deadlock_detect
+                && !available
+                && current_proc.check_semaphore_deadlock(&threads, tid, sem_id)
+            {
+                return -0xdead;
+            }
+            if !sem.down(tid) {
+                // 资源不足，记录该线程的待满足请求（它已进入信号量等待队列）。
+                current_proc.sem_wait.insert(tid, sem_id);
+                -1
+            } else {
+                // 成功获得一个单位的资源，计入该线程的分配矩阵。
+                *current_proc.sem_alloc.entry((tid, sem_id)).or_insert(0) += 1;
+                0
+            }
         }
 
         /// 创建互斥锁（blocking=true 为阻塞锁）
@@ -775,8 +803,13 @@ mod impls {
             let processor: *mut ProcessorInner = PROCESSOR.get_mut() as *mut ProcessorInner;
             let current_proc = unsafe { (*processor).get_current_proc().unwrap() };
             let mutex = Arc::clone(current_proc.mutex_list[mutex_id].as_ref().unwrap());
-            if let Some(tid) = mutex.unlock() {
-                unsafe { (*processor).re_enque(tid); }
+            if let Some(waking_tid) = mutex.unlock() {
+                // 阻塞互斥锁的解锁语义是“直接把锁转交给被唤醒线程”。
+                current_proc.mutex_wait.remove(&waking_tid);
+                current_proc.mutex_owner.insert(mutex_id, waking_tid);
+                unsafe { (*processor).re_enque(waking_tid); }
+            } else {
+                current_proc.mutex_owner.remove(&mutex_id);
             }
             0
         }
@@ -784,11 +817,30 @@ mod impls {
         /// 加锁，已被占用则阻塞
         fn mutex_lock(&self, _caller: Caller, mutex_id: usize) -> isize {
             let processor: *mut ProcessorInner = PROCESSOR.get_mut() as *mut ProcessorInner;
-            let current = unsafe { (*processor).current().unwrap() };
-            let tid = current.tid;
+            let pid = unsafe { (*processor).get_current_proc().unwrap().pid };
+            let threads = unsafe {
+                (*processor).get_thread(pid).map(|v| v.clone()).unwrap_or_default()
+            };
+            let tid = unsafe { (*processor).current().unwrap().tid };
             let current_proc = unsafe { (*processor).get_current_proc().unwrap() };
             let mutex = Arc::clone(current_proc.mutex_list[mutex_id].as_ref().unwrap());
-            if !mutex.lock(tid) { -1 } else { 0 }
+            let occupied = current_proc.mutex_owner.contains_key(&mutex_id);
+            // 练习题：对已被占用的互斥锁做安全性检查，超出自持也属于死锁。
+            if current_proc.deadlock_detect
+                && occupied
+                && current_proc.check_mutex_deadlock(&threads, tid, mutex_id)
+            {
+                return -0xdead;
+            }
+            if mutex.lock(tid) {
+                current_proc.mutex_wait.remove(&tid);
+                current_proc.mutex_owner.insert(mutex_id, tid);
+                0
+            } else {
+                // 锁被占用，记录该线程的待满足请求。
+                current_proc.mutex_wait.insert(tid, mutex_id);
+                -1
+            }
         }
 
         /// 创建条件变量
@@ -827,15 +879,31 @@ mod impls {
             let mutex = Arc::clone(current_proc.mutex_list[mutex_id].as_ref().unwrap());
             let (flag, waking_tid) = condvar.wait_with_mutex(tid, mutex);
             if let Some(waking_tid) = waking_tid {
+                // wait_with_mutex 解锁时把互斥锁转交给了该线程。
+                current_proc.mutex_owner.insert(mutex_id, waking_tid);
+                current_proc.mutex_wait.remove(&waking_tid);
                 unsafe { (*processor).re_enque(waking_tid); }
             }
-            if !flag { -1 } else { 0 }
+            if flag {
+                // 条件变量等待结束并成功重新获得互斥锁。
+                current_proc.mutex_owner.insert(mutex_id, tid);
+                current_proc.mutex_wait.remove(&tid);
+                0
+            } else {
+                // 重新加锁失败，当前线程在互斥锁的等待队列中阻塞。
+                current_proc.mutex_wait.insert(tid, mutex_id);
+                -1
+            }
         }
 
-        /// 死锁检测（TODO 练习题）
+        /// 死锁检测开关（练习题）：为当前进程启用或禁用死锁检测。
         fn enable_deadlock_detect(&self, _caller: Caller, is_enable: i32) -> isize {
-            tg_console::log::info!("enable_deadlock_detect: is_enable = {is_enable}, not implemented");
-            -1
+            if is_enable != 0 && is_enable != 1 {
+                return -1;
+            }
+            let current_proc = PROCESSOR.get_mut().get_current_proc().unwrap();
+            current_proc.deadlock_detect = is_enable == 1;
+            0
         }
     }
 }

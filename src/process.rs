@@ -27,7 +27,7 @@ use crate::{
     build_flags, fs::Fd, map_portal, parse_flags, processor::ProcessorInner, Sv39, Sv39Manager,
     PROCESSOR,
 };
-use alloc::{alloc::alloc_zeroed, boxed::Box, sync::Arc, vec::Vec};
+use alloc::{alloc::alloc_zeroed, boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use core::alloc::Layout;
 use spin::Mutex;
 use tg_kernel_context::{foreign::ForeignContext, LocalContext};
@@ -84,6 +84,16 @@ pub struct Process {
     pub mutex_list: Vec<Option<Arc<dyn MutexTrait>>>,
     /// 条件变量列表（**本章新增**，所有线程共享）
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
+    /// 是否开启死锁检测（练习题：按进程开启）
+    pub deadlock_detect: bool,
+    /// 每个线程已占有的各类信号量数量：(tid, sem_id) -> count
+    pub sem_alloc: BTreeMap<(ThreadId, usize), usize>,
+    /// 因信号量不足而阻塞的线程及其正在请求的 sem_id
+    pub sem_wait: BTreeMap<ThreadId, usize>,
+    /// 每个互斥锁当前的持有线程：mutex_id -> tid
+    pub mutex_owner: BTreeMap<usize, ThreadId>,
+    /// 因互斥锁被占用而阻塞的线程及其正在请求的 mutex_id
+    pub mutex_wait: BTreeMap<ThreadId, usize>,
 }
 
 impl Process {
@@ -134,6 +144,11 @@ impl Process {
                 semaphore_list: Vec::new(),
                 mutex_list: Vec::new(),
                 condvar_list: Vec::new(),
+                deadlock_detect: false,
+                sem_alloc: BTreeMap::new(),
+                sem_wait: BTreeMap::new(),
+                mutex_owner: BTreeMap::new(),
+                mutex_wait: BTreeMap::new(),
             },
             thread,
         ))
@@ -206,8 +221,123 @@ impl Process {
                 semaphore_list: Vec::new(),
                 mutex_list: Vec::new(),
                 condvar_list: Vec::new(),
+                deadlock_detect: false,
+                sem_alloc: BTreeMap::new(),
+                sem_wait: BTreeMap::new(),
+                mutex_owner: BTreeMap::new(),
+                mutex_wait: BTreeMap::new(),
             },
             thread,
         ))
     }
+
+    /// 银行家算法安全性检查（死锁检测核心）。
+    ///
+    /// 输入当前可用的各类资源数 `available`，以及每个线程的分配量
+    /// `allocation(tid, j)` 和还需申请量 `need(tid, j)`。算法不断寻找
+    /// `need <= work` 的线程，使其执行完成并释放其已占有的资源；若最终所有
+    /// 线程都能完成则系统处于安全状态，否则请求会导致（潜在）死锁。
+    fn is_safe_state<F, N>(
+        threads: &[ThreadId],
+        n_resources: usize,
+        available: &[usize],
+        mut allocation: F,
+        mut need: N,
+    ) -> bool
+    where
+        F: FnMut(ThreadId, usize) -> usize,
+        N: FnMut(ThreadId, usize) -> usize,
+    {
+        let mut work = available.to_vec();
+        let mut finish = vec![false; threads.len()];
+        loop {
+            let mut progressed = false;
+            for (i, &tid) in threads.iter().enumerate() {
+                if finish[i] {
+                    continue;
+                }
+                if (0..n_resources).all(|j| need(tid, j) <= work[j]) {
+                    finish[i] = true;
+                    progressed = true;
+                    for j in 0..n_resources {
+                        work[j] += allocation(tid, j);
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        finish.iter().all(|&f| f)
+    }
+
+    /// 信号量死锁检测：把各信号量看作一类资源，判断加入本次请求后是否安全。
+    pub fn check_semaphore_deadlock(
+        &self,
+        threads: &[ThreadId],
+        tid: ThreadId,
+        sem_id: usize,
+    ) -> bool {
+        let n_resources = self.semaphore_list.len();
+        let mut available = vec![0usize; n_resources];
+        for (id, sem) in self.semaphore_list.iter().enumerate() {
+            if let Some(sem) = sem {
+                let count = sem.inner.exclusive_access().count;
+                if count > 0 {
+                    available[id] = count as usize;
+                }
+            }
+        }
+        let safe = Self::is_safe_state(
+            threads,
+            n_resources,
+            &available,
+            |t, j| self.sem_alloc.get(&(t, j)).copied().unwrap_or(0),
+            |t, j| {
+                if (t == tid && j == sem_id) || self.sem_wait.get(&t) == Some(&j) {
+                    1
+                } else {
+                    0
+                }
+            },
+        );
+        !safe
+    }
+
+    /// 互斥锁死锁检测：每个互斥锁是一种数量为 1 的资源。
+    pub fn check_mutex_deadlock(
+        &self,
+        threads: &[ThreadId],
+        tid: ThreadId,
+        mutex_id: usize,
+    ) -> bool {
+        let n_resources = self.mutex_list.len();
+        let mut available = vec![1usize; n_resources];
+        for &id in self.mutex_owner.keys() {
+            if id < n_resources {
+                available[id] = 0;
+            }
+        }
+        let safe = Self::is_safe_state(
+            threads,
+            n_resources,
+            &available,
+            |t, j| {
+                if self.mutex_owner.get(&j) == Some(&t) {
+                    1
+                } else {
+                    0
+                }
+            },
+            |t, j| {
+                if (t == tid && j == mutex_id) || self.mutex_wait.get(&t) == Some(&j) {
+                    1
+                } else {
+                    0
+                }
+            },
+        );
+        !safe
+    }
+
 }
